@@ -19,7 +19,8 @@ function run(cmd, cmdArgs, cwd) {
 const targets = [];
 if (args.includes('--stream-only')) targets.push('stream');
 else if (args.includes('--tools-only')) targets.push('tools');
-else targets.push('stream', 'tools');
+else if (args.includes('--docfmt-only')) targets.push('docfmt');
+else targets.push('stream', 'tools', 'docfmt');
 
 const PY = process.env.PYTHON ?? 'py -3';
 const [pyCmd, ...pyPrefix] = PY.split(' ');
@@ -29,6 +30,9 @@ if (targets.includes('stream')) {
 }
 if (targets.includes('tools')) {
   run(pyCmd, [...pyPrefix, '-m', 'PyInstaller', '--clean', '--noconfirm', '--onefile', 'agent_tools.py'], agentDir);
+}
+if (targets.includes('docfmt')) {
+  run(pyCmd, [...pyPrefix, '-m', 'PyInstaller', '--clean', '--noconfirm', '--onefile', 'doc_format_llm.py'], agentDir);
 }
 
 console.log('Agent exes built in agent-controller/dist');

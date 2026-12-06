@@ -1,9 +1,9 @@
 use std::{path::PathBuf, sync::Mutex};
 use serde_json::Value;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::{fs, io::AsyncWriteExt, process::Command};
 use crate::agent::{child_env, python_program, workspace_root, workspace_root_fallback};
-use crate::agent_paths::{dev_docx_converter_cjs, docx_converter_path, repo_root, tools_binary_path};
+use crate::agent_paths::{doc_format_binary_path, dev_docx_converter_cjs, docx_converter_path, repo_root, tools_binary_path};
 
 #[tauri::command]
 pub async fn select_folder(app: AppHandle) -> Result<Option<String>, String> {
@@ -49,7 +49,7 @@ pub async fn pick_docx_file(app: AppHandle) -> Result<Option<Value>, String> {
     })))
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for chunk in bytes.chunks(3) {
@@ -65,10 +65,189 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// 把前端传来的 base64 DOCX 字节解码并写入用户在「另存为」弹框里选中的路径。
 #[tauri::command]
-pub async fn load_wechat_article(app: AppHandle, ws: tauri::State<'_, Mutex<PathBuf>>) -> Result<Option<Value>, String> {
-    let root = current_workspace_root(&app, &ws);
-    let path = root.join("微信公众号").join("最近文章.json");
+pub async fn save_docx_file(app: AppHandle, file_name: String, base64: String) -> Result<Option<String>, String> {
+    let handle = app.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        handle.dialog().file().set_file_name(file_name).blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let path_str = match picked {
+        Some(p) => p.to_string(),
+        None => return Ok(None),
+    };
+    let path = PathBuf::from(&path_str);
+
+    let bytes = base64_decode(base64.as_bytes()).map_err(|e| format!("Base64 解码失败：{e}"))?;
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|e| format!("保存 Word 文档失败：{e}"))?;
+
+    Ok(Some(path_str))
+}
+
+/// 把 base64 字符映射回 6 位值，不合法返回 255。
+fn base64_value(b: u8) -> u8 {
+    match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => 255,
+    }
+}
+
+/// 极简 base64 解码（只处理标准字母表，兼容前端 btoa 输出）。
+fn base64_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut i = 0;
+    while i < input.len() {
+        // 跳过填充与空白
+        if input[i] == b'=' || input[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let c0 = base64_value(input[i]);
+        if c0 == 255 {
+            return Err(format!("非法 base64 字符：{}", input[i] as char));
+        }
+        let c1 = if i + 1 < input.len() && input[i + 1] != b'=' { base64_value(input[i + 1]) } else { 0 };
+        if c1 == 255 && input[i + 1] != b'=' {
+            return Err(format!("非法 base64 字符：{}", input[i + 1] as char));
+        }
+        let c2 = if i + 2 < input.len() && input[i + 2] != b'=' { base64_value(input[i + 2]) } else { 0 };
+        if c2 == 255 && input[i + 2] != b'=' {
+            return Err(format!("非法 base64 字符：{}", input[i + 2] as char));
+        }
+        let c3 = if i + 3 < input.len() && input[i + 3] != b'=' { base64_value(input[i + 3]) } else { 0 };
+        if c3 == 255 && input[i + 3] != b'=' {
+            return Err(format!("非法 base64 字符：{}", input[i + 3] as char));
+        }
+
+        let n = (c0 as u32) << 18 | (c1 as u32) << 12 | (c2 as u32) << 6 | (c3 as u32);
+        out.push((n >> 16) as u8);
+        if input.get(i + 2) != Some(&b'=') {
+            out.push((n >> 8) as u8);
+        }
+        if input.get(i + 3) != Some(&b'=') {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+/// 公众号稿件的存储目录：`<workspace>/微信公众号/文章/<id>.json`。
+/// 一份稿件一个文件，用户才能像 Word 一样在多份稿件之间来回切换。
+fn wechat_articles_dir(root: &std::path::Path) -> PathBuf {
+    root.join("微信公众号").join("文章")
+}
+
+fn sanitize_article_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err("文章 id 不合法".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn now_stamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// 老版本只保存一份 `最近文章.json`，首次进入时把它迁移成一篇正式稿件。
+async fn migrate_legacy_article(dir: &std::path::Path) {
+    let Some(parent) = dir.parent() else { return };
+    let legacy = parent.join("最近文章.json");
+    let Ok(text) = fs::read_to_string(&legacy).await else { return };
+    let Ok(mut draft) = serde_json::from_str::<Value>(&text) else { return };
+    let id = format!("article-{}", chrono::Utc::now().timestamp_millis());
+    if let Some(object) = draft.as_object_mut() {
+        object.insert("id".into(), serde_json::json!(id));
+        if !object.contains_key("createdAt") {
+            object.insert("createdAt".into(), serde_json::json!(now_stamp()));
+        }
+    }
+    if fs::create_dir_all(dir).await.is_err() {
+        return;
+    }
+    let path = dir.join(format!("{id}.json"));
+    let Ok(serialized) = serde_json::to_string_pretty(&draft) else { return };
+    if fs::write(&path, serialized).await.is_err() {
+        return;
+    }
+    let _ = fs::remove_file(&legacy).await;
+}
+
+async fn collect_article_summaries(dir: &std::path::Path) -> Result<Vec<Value>, String> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut entries = match fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(_) => return Ok(items),
+    };
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path).await else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+        let id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        items.push(serde_json::json!({
+            "id": id,
+            "title": value.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+            "subtitle": value.get("subtitle").and_then(|v| v.as_str()).unwrap_or(""),
+            "updatedAt": value.get("updatedAt").and_then(|v| v.as_str()).unwrap_or(""),
+        }));
+    }
+    items.sort_by(|left, right| {
+        let left_time = left.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        let right_time = right.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        right_time.cmp(left_time)
+    });
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn list_wechat_articles(
+    app: AppHandle,
+    ws: tauri::State<'_, Mutex<PathBuf>>,
+) -> Result<Vec<Value>, String> {
+    let dir = wechat_articles_dir(&current_workspace_root(&app, &ws));
+    let mut items = collect_article_summaries(&dir).await?;
+    if items.is_empty() {
+        migrate_legacy_article(&dir).await;
+        items = collect_article_summaries(&dir).await?;
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn load_wechat_article(
+    app: AppHandle,
+    ws: tauri::State<'_, Mutex<PathBuf>>,
+    id: String,
+) -> Result<Option<Value>, String> {
+    let path = wechat_articles_dir(&current_workspace_root(&app, &ws))
+        .join(format!("{}.json", sanitize_article_id(&id)?));
     match fs::read_to_string(path).await {
         Ok(text) => Ok(Some(serde_json::from_str(&text).map_err(|e| e.to_string())?)),
         Err(_) => Ok(None),
@@ -76,19 +255,49 @@ pub async fn load_wechat_article(app: AppHandle, ws: tauri::State<'_, Mutex<Path
 }
 
 #[tauri::command]
-pub async fn save_wechat_article(app: AppHandle, ws: tauri::State<'_, Mutex<PathBuf>>, article: Value) -> Result<bool, String> {
-    let root = current_workspace_root(&app, &ws);
-    let dir = root.join("微信公众号");
+pub async fn save_wechat_article(
+    app: AppHandle,
+    ws: tauri::State<'_, Mutex<PathBuf>>,
+    article: Value,
+) -> Result<bool, String> {
+    let id = sanitize_article_id(article.get("id").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let dir = wechat_articles_dir(&current_workspace_root(&app, &ws));
     fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{id}.json"));
+    let created_at = fs::read_to_string(&path)
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("createdAt").and_then(|v| v.as_str()).map(|v| v.to_string()))
+        .unwrap_or_else(now_stamp);
     let draft = serde_json::json!({
+        "id": id,
         "title": article.get("title").and_then(|v| v.as_str()).unwrap_or(""),
         "subtitle": article.get("subtitle").and_then(|v| v.as_str()).unwrap_or(""),
         "content": article.get("content").and_then(|v| v.as_str()).unwrap_or(""),
         "outlineTree": article.get("outlineTree").cloned().unwrap_or(Value::Array(vec![])),
-        "updatedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "createdAt": created_at,
+        "updatedAt": now_stamp(),
     });
-    fs::write(dir.join("最近文章.json"), serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+    fs::write(path, serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+#[tauri::command]
+pub async fn delete_wechat_article(
+    app: AppHandle,
+    ws: tauri::State<'_, Mutex<PathBuf>>,
+    id: String,
+) -> Result<bool, String> {
+    let path = wechat_articles_dir(&current_workspace_root(&app, &ws))
+        .join(format!("{}.json", sanitize_article_id(&id)?));
+    match fs::remove_file(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -163,7 +372,7 @@ pub async fn annotate_wechat_article(app: AppHandle, request: Value) -> Result<V
         return Err("选中文本和批注不能为空".into());
     }
     // 旧 Electron：优先用前端传入的 token/url，缺失时回退读 local-llm-engine/config/config.toml。
-    let (base_url, api_key, model) = annotation_credentials(Some(&app), &request)?;
+    let (base_url, api_key, model) = llm_credentials(Some(&app), &request, "批注")?;
     // 与旧 Electron 保持一致的提示词约束，避免模型输出解释/系统消息污染正文。
     let prompt = format!(
         "请根据用户批注改写选中的原文。\n只输出最终替换文本；禁止输出解释、前缀、引号、Markdown、系统消息、权限提示、执行计划或工具调用。\n\n文章标题：{}\n\n文章上下文：{}\n\n选中的原文：{}\n\n用户批注：{}",
@@ -198,7 +407,84 @@ pub async fn annotate_wechat_article(app: AppHandle, request: Value) -> Result<V
     Ok(serde_json::json!({"replacement": replacement}))
 }
 
-fn annotation_credentials(app: Option<&AppHandle>, request: &Value) -> Result<(String, String, String), String> {
+/// 「文档排版」：把格式要求文档的文字交给模型，解析成排版规格。
+///
+/// 前端负责抽取 docx 纯文本与生成提示词，这里只做一次非流式的 chat 调用，
+/// 把模型原始输出原样回传（JSON 校验与合并放在前端，便于复用类型定义）。
+#[tauri::command]
+pub async fn doc_format_llm(app: AppHandle, request: Value) -> Result<Value, String> {
+    let user = request.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if user.is_empty() {
+        return Err("没有可分析的格式要求内容".into());
+    }
+    let stdout = call_doc_format_tool(&app, &request).await?;
+    let payload: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        format!(
+            "排版解析工具返回非 JSON：{}（{e}）",
+            stdout.chars().take(200).collect::<String>()
+        )
+    })?;
+    if payload.get("type").and_then(|v| v.as_str()) == Some("doc_format_error") {
+        let msg = payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("本地排版解析失败");
+        return Err(msg.to_string());
+    }
+    let content = payload
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if content.is_empty() {
+        return Err("本地模型没有返回内容".into());
+    }
+    Ok(serde_json::json!({
+        "content": content,
+        "model": payload.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        "finishReason": payload.get("finishReason").and_then(|v| v.as_str()).unwrap_or(""),
+        "elapsedMs": payload.get("elapsedMs").and_then(|v| v.as_u64()).unwrap_or(0),
+    }))
+}
+
+/// 「文档排版」：把 AI 读出来的排版方案落盘，下次打开弹窗直接复用，
+/// 不必为同一份格式要求反复跑模型。
+#[tauri::command]
+pub async fn save_doc_format_profile(app: AppHandle, profile: Value) -> Result<(), String> {
+    let path = document_format_profile_path(&app);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let body = serde_json::json!({"savedAt": saved_at, "profile": profile});
+    let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("保存格式方案失败：{e}"))
+}
+
+/// 「文档排版」：读取上次保存的排版方案，没有则返回 null。
+#[tauri::command]
+pub async fn load_doc_format_profile(app: AppHandle) -> Result<Value, String> {
+    let path = document_format_profile_path(&app);
+    if !path.exists() {
+        return Ok(Value::Null);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取格式方案失败：{e}"))?;
+    let parsed: Value = serde_json::from_str(&text).map_err(|e| format!("格式方案文件已损坏：{e}"))?;
+    Ok(parsed.get("profile").cloned().unwrap_or(parsed))
+}
+
+fn document_format_profile_path(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("document_format_profile.json"))
+        .unwrap_or_else(|_| PathBuf::from("document_format_profile.json"))
+}
+
+fn llm_credentials(app: Option<&AppHandle>, request: &Value, label: &str) -> Result<(String, String, String), String> {
     let mut base_url = request.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("").trim().trim_end_matches('/').to_string();
     let mut api_key = request.get("authToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mut model = request.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -211,7 +497,7 @@ fn annotation_credentials(app: Option<&AppHandle>, request: &Value) -> Result<(S
     }
     if model.is_empty() { model = "qwen-plus".into(); }
     if base_url.is_empty() || api_key.is_empty() {
-        return Err("批注模型配置不完整，请检查 local-llm-engine/config/config.toml".into());
+        return Err(format!("{label}模型配置不完整，请检查 local-llm-engine/config/config.toml"));
     }
     Ok((base_url, api_key, model))
 }
@@ -386,6 +672,74 @@ fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// 排版要求解析工具：一次性进程，把格式要求文档交给 local-llm-engine 的 LLM
+/// 解析成结构化排版参数。与 `run_agent_controller` 不同，这里不走常驻 agent
+/// 流程，而是做一次非流式的模型调用，结果直接回给前端。
+async fn call_doc_format_tool(app: &AppHandle, request: &Value) -> Result<String, String> {
+    let root = repo_root(Some(app));
+    let script = root.as_ref().map(|r| r.join("agent-controller").join("doc_format_llm.py"));
+    let use_script = script.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let (program, args, cwd): (String, Vec<String>, Option<PathBuf>) = if use_script {
+        (
+            python_program(),
+            vec![script.unwrap().to_string_lossy().to_string()],
+            root,
+        )
+    } else {
+        (
+            doc_format_binary_path(app).to_string_lossy().to_string(),
+            vec![],
+            root,
+        )
+    };
+    let mut child_cmd = Command::new(program);
+    child_cmd
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .envs(child_env())
+        .current_dir(cwd.unwrap_or_else(|| PathBuf::from(".")));
+    crate::process_util::hide_console_tokio(&mut child_cmd);
+    let mut child = child_cmd
+        .spawn()
+        .map_err(|e| format!("启动排版解析工具失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
+        stdin
+            .write_all(format!("{payload}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.shutdown().await.map_err(|e| e.to_string())?;
+    }
+    let timeout_secs = request.get("timeoutSecs").and_then(|v| v.as_u64()).unwrap_or(150);
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs + 20),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "排版解析超时，请缩短格式要求文档后重试".to_string())?
+    .map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() {
+        let detail: String = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(if detail.is_empty() {
+            format!("排版解析工具没有返回内容（{}）", out.status)
+        } else {
+            detail
+        });
+    }
+    Ok(stdout)
 }
 
 async fn call_agent_tools(app: &AppHandle, param: &str) -> Result<String, String> {

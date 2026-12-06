@@ -3,6 +3,7 @@
 mod agent;
 mod agent_paths;
 mod commands;
+mod document_format;
 mod pipeline;
 mod process_util;
 mod virtual_universe;
@@ -39,9 +40,18 @@ fn main() {
             commands::select_folder,
             commands::load_wechat_article,
             commands::save_wechat_article,
+            commands::list_wechat_articles,
+            commands::delete_wechat_article,
             commands::import_wechat_docx,
             commands::pick_docx_file,
+            commands::save_docx_file,
+            document_format::pick_docx_path,
+            document_format::apply_document_format,
+            document_format::reveal_in_explorer,
             commands::annotate_wechat_article,
+            commands::doc_format_llm,
+            commands::save_doc_format_profile,
+            commands::load_doc_format_profile,
             commands::llm_setting,
             commands::jira_oauth_login,
             pipeline::load_pipeline_store,
