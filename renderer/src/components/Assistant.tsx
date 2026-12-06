@@ -9,6 +9,7 @@ import {
     LayoutOutlined,
     WechatOutlined,
     GlobalOutlined,
+    FileWordOutlined,
 } from '@ant-design/icons';
 import {SHOW_PIPELINE_TASK, SHOW_TOKEN_MANAGE} from '../config/featureFlags';
 
@@ -21,7 +22,8 @@ type SettingProps = {
 
 const items = [
     {key: 'chat', icon: <CommentOutlined/>, label: '新任务编排'},
-    {key: 'wechatArticle', icon: <WechatOutlined/>, label: '公众号编排'},
+    {key: 'wechatArticle', icon: <WechatOutlined/>, label: '文章编辑器'},
+    {key: 'documentFormat', icon: <FileWordOutlined/>, label: '文档排版'},
     {key: 'virtualUniverse', icon: <GlobalOutlined/>, label: '虚拟宇宙'},
     {key: 'pipelineTask', icon: <ApiOutlined/>, label: '流水线任务'},
     {key: 'tokenMange', icon: <MenuOutlined/>, label: '词元流量管理'},

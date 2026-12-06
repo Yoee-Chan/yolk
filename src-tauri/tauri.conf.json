@@ -32,6 +32,7 @@
     ],
     "resources": [
       "binaries/*",
+      "resources/document-format/*",
       "../renderer/public/yolk-logo.ico"
     ],
     "windows": {

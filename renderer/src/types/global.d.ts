@@ -4,10 +4,12 @@ declare module '*.png' {
 }
 
 type WechatArticleDraft = {
+    id: string;
     title: string;
     subtitle: string;
     content: string;
     outlineTree: unknown[];
+    createdAt?: string;
     updatedAt: string;
 };
 
@@ -29,8 +31,10 @@ declare global {
 
             selectFolder: () => Promise<string | null>;
             importWechatDocx: () => Promise<{fileName: string; markdown: string; title: string; outline: Array<{level: number; text: string}>} | null>;
-            loadWechatArticle: () => Promise<WechatArticleDraft | null>;
+            loadWechatArticle: (id: string) => Promise<WechatArticleDraft | null>;
             saveWechatArticle: (article: WechatArticleDraft) => Promise<boolean>;
+            listWechatArticles?: () => Promise<Array<{id: string; title: string; subtitle: string; updatedAt: string}>>;
+            deleteWechatArticle?: (id: string) => Promise<boolean>;
             annotateWechatArticle: (request: {
                 selectedText: string;
                 annotation: string;

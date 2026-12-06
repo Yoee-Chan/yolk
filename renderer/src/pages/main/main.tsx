@@ -11,6 +11,7 @@ import TokenMange from '../../components/TokenMange';
 import Setting from '../../components/Setting';
 import Connectors from '../../components/Connectors';
 import WeChatArticleComposer from '../../components/WeChatArticleComposer';
+import DocumentFormatModal from '../../components/document-format/DocumentFormatModal';
 import VirtualUniverse from '../../components/virtual-universe/VirtualUniverse';
 import UserProfileBar from '../../components/auth/UserProfileBar';
 import {cloudApi, type ChatTaskSummary} from '../../api/cloudApi';
@@ -41,6 +42,7 @@ export default function MainPage() {
     const [showWelcome, setShowWelcome] = useState(true);
     const [chatKey, setChatKey] = useState(0);
     const [tasksLoading, setTasksLoading] = useState(false);
+    const [formatModalOpen, setFormatModalOpen] = useState(false);
 
     const refreshTasks = useCallback(async () => {
         if (!user) {
@@ -188,7 +190,17 @@ export default function MainPage() {
     return (
         <div className={activeKey === 'wechatArticle' ? 'layout layout--composer' : 'layout'}>
             {activeKey !== 'wechatArticle' ? <aside className="sidebar">
-                <Assistant activeItem={activeKey} onClickItem={(item) => setActiveKey(item as keyof typeof PageMap)}/>
+                <Assistant
+                    activeItem={activeKey}
+                    onClickItem={(item) => {
+                        // 「文档排版」是弹窗型入口，不切换主面板
+                        if (item === 'documentFormat') {
+                            setFormatModalOpen(true);
+                            return;
+                        }
+                        setActiveKey(item as keyof typeof PageMap);
+                    }}
+                />
                 <div className="sidebar-divider" role="separator"/>
                 <History
                     tasks={tasks}
@@ -229,6 +241,7 @@ export default function MainPage() {
                     <ActiveComponent/>
                 )}
             </div>
+            <DocumentFormatModal open={formatModalOpen} onClose={() => setFormatModalOpen(false)}/>
         </div>
     );
 }

@@ -110,6 +110,18 @@ pub fn tools_binary_path(app: &AppHandle) -> PathBuf {
     first_existing(candidates, fallback)
 }
 
+/// 排版要求解析工具：开发期用 python 跑脚本，打包后跑 sidecar exe。
+pub fn doc_format_binary_path(app: &AppHandle) -> PathBuf {
+    let names = exe_names("doc_format_llm.exe");
+    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let candidates = resource_candidates(app, &refs);
+    let fallback = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("doc_format_llm.exe"));
+    first_existing(candidates, fallback)
+}
+
 /// DOCX 转换器：生产包优先使用打包的 node 脚本，
 /// 兼容历史命名。调用方优先尝试 `.cjs`（用 node 运行），
 /// 找不到时再尝试 exe。

@@ -11,6 +11,7 @@ mkdirSync(outDir, { recursive: true });
 const files = [
   ['agent-controller', 'dist', 'agent_stream.exe', 'agent_stream-x86_64-pc-windows-msvc.exe'],
   ['agent-controller', 'dist', 'agent_tools.exe', 'agent_tools-x86_64-pc-windows-msvc.exe'],
+  ['agent-controller', 'dist', 'doc_format_llm.exe', 'doc_format_llm-x86_64-pc-windows-msvc.exe'],
 ];
 
 let missing = [];

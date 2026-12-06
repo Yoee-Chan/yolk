@@ -25,7 +25,87 @@ _AC_ROOT = Path(__file__).resolve().parents[3] / "agent-controller"
 _WORKSPACE_JSON = _AC_ROOT / "llm_config" / "workspace.json"
 _MAIL_ACCOUNT_JSON = _AC_ROOT / "llm_config" / "mail_account.json"
 
+if sys.platform == "win32":
+    import winreg
+else:  # pragma: no cover - 非 Windows 平台走不到这里
+    winreg = None  # type: ignore[assignment]
+
+_IMAP_REQUIRED_FIELDS = ("imap_host", "username", "password")
+
+
+# --------------------------------------------------------------------------- #
+# 本机 Outlook 环境探测（只读注册表 / 文件，不启动任何程序）
+# --------------------------------------------------------------------------- #
+
+
+def _reg_value(path: str, name: str = "", hive: Any = None) -> str:
+    if winreg is None:
+        return ""
+    hive = winreg.HKEY_LOCAL_MACHINE if hive is None else hive
+    try:
+        with winreg.OpenKey(hive, path) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return str(value).strip()
+    except OSError:
+        return ""
+
+
+def _outlook_clsid(*, wow64: bool = False) -> str:
+    """经典 Outlook 的 ProgID → CLSID 映射；为空说明 COM 自动化完全没注册。"""
+    if winreg is None:
+        return ""
+    path = r"WOW6432Node\Outlook.Application\CLSID" if wow64 else r"Outlook.Application\CLSID"
+    return _reg_value(path, "", winreg.HKEY_CLASSES_ROOT)
+
+
+def _outlook_exe_paths() -> List[str]:
+    """经典 Outlook 主程序路径；新版 Outlook（MSIX）没有这个 exe。"""
+    found: List[str] = []
+    install_path = _reg_value(
+        r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", "InstallationPath"
+    )
+    if install_path:
+        found += [
+            os.path.join(install_path, "root", "Office16", "OUTLOOK.EXE"),
+            os.path.join(install_path, "Office16", "OUTLOOK.EXE"),
+        ]
+    for root in (
+        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+    ):
+        office = os.path.join(root, "Microsoft Office")
+        for sub in (("root", "Office16"), ("Office16",), ("root", "Office15"), ("Office15",)):
+            found.append(os.path.join(office, *sub, "OUTLOOK.EXE"))
+    return [path for path in found if os.path.isfile(path)]
+
+
+def _new_outlook_installed() -> bool:
+    """新版 Outlook（Microsoft.OutlookForWindows）会在 LOCALAPPDATA 下建 Olk 目录。"""
+    local = os.environ.get("LOCALAPPDATA")
+    return bool(local) and os.path.isdir(os.path.join(local, "Microsoft", "Olk"))
+
+
+def _office_products() -> Tuple[str, str]:
+    ids = _reg_value(r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", "ProductReleaseIds")
+    platform = _reg_value(r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", "Platform")
+    return ids, platform
+
+
+def _powershell_candidates() -> List[str]:
+    """Outlook 与 PowerShell 位数必须一致，否则同样报 80040154。"""
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    ps64 = os.path.join(windir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    ps32 = os.path.join(windir, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe")
+    ordered = [ps64, ps32]
+    if _outlook_clsid(wow64=True) and not _outlook_clsid():
+        ordered = [ps32, ps64]
+    existing = [path for path in ordered if os.path.isfile(path)]
+    return existing or ["powershell.exe"]
+
+
+# --------------------------------------------------------------------------- #
 # 脚本保持纯 ASCII，中文一律通过环境变量传入，避免 PowerShell 读文件时的编码坑。
+# --------------------------------------------------------------------------- #
 _PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -141,27 +221,51 @@ def _safe_filename(name: str, fallback: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def _run_powershell(env_extra: Dict[str, str], timeout: int) -> subprocess.CompletedProcess:
+def _one_line(text: str, limit: int = 400) -> str:
+    """PowerShell 的报错是多行 + 缩进，压成一行再展示。"""
+    return " ".join((text or "").split())[:limit]
+
+
+def _run_powershell(env_extra: Dict[str, str], timeout: int) -> Tuple[Optional[subprocess.CompletedProcess], str]:
+    """依次用 64 位 / 32 位 PowerShell 试一遍，返回第一个成功的结果。
+
+    32 位 Office 只在 32 位 PowerShell 里可见其 COM 注册，这是 80040154 最常见的成因之一。
+    """
     script_file = Path(tempfile.gettempdir()) / "yolk_outlook_attachment.ps1"
     script_file.write_text(_PS_SCRIPT, encoding="utf-8")
     env = {**os.environ, **env_extra, "PYTHONIOENCODING": "utf-8"}
-    return subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script_file),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-    )
+
+    last_error = ""
+    for exe in _powershell_candidates():
+        try:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_file),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+            )
+        except FileNotFoundError:
+            last_error = f"找不到 PowerShell：{exe}"
+            continue
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            return proc, ""
+        last_error = _one_line(
+            (proc.stderr or "").strip()
+            or (proc.stdout or "").strip()
+            or f"{os.path.basename(exe)} 退出码 {proc.returncode}"
+        )
+    return None, last_error
 
 
 # --------------------------------------------------------------------------- #
@@ -169,14 +273,22 @@ def _run_powershell(env_extra: Dict[str, str], timeout: int) -> subprocess.Compl
 # --------------------------------------------------------------------------- #
 
 
-def _imap_config() -> Optional[Dict[str, Any]]:
+def _imap_config() -> Tuple[Optional[Dict[str, Any]], List[str]]:
     cfg = _read_json(_MAIL_ACCOUNT_JSON)
-    host = str(cfg.get("imap_host") or "").strip()
-    username = str(cfg.get("username") or "").strip()
-    password = str(cfg.get("password") or "").strip()
-    if not host or not username or not password:
-        return None
-    return cfg
+    missing = [key for key in _IMAP_REQUIRED_FIELDS if not str(cfg.get(key) or "").strip()]
+    if missing:
+        return None, missing
+    return cfg, []
+
+
+def _imap_setup_hint(missing: List[str]) -> str:
+    if not missing:
+        return ""
+    return (
+        f"IMAP 账号未配置完整：{_MAIL_ACCOUNT_JSON} 里的 {'、'.join(missing)} 为空。"
+        "QQ 邮箱用 imap.qq.com、163 用 imap.163.com、Outlook.com/M365 用 outlook.office365.com"
+        "（端口 993 + SSL）；password 填网页端生成的「应用专用密码 / 授权码」，不是登录密码。"
+    )
 
 
 def _imap_save_attachments(
@@ -271,6 +383,65 @@ def _imap_save_attachments(
 
 
 # --------------------------------------------------------------------------- #
+# 失败时的环境诊断信息
+# --------------------------------------------------------------------------- #
+
+
+def _build_failure_message(
+    outlook_detail: str,
+    imap_missing: List[str],
+    imap_error: str,
+) -> str:
+    clsid64 = _outlook_clsid()
+    clsid32 = _outlook_clsid(wow64=True)
+    exe_paths = _outlook_exe_paths()
+    products, platform = _office_products()
+    new_outlook = _new_outlook_installed()
+    classic_available = bool(clsid64 or clsid32 or exe_paths)
+
+    lines: List[str] = ["无法读取邮箱附件：Classic Outlook（COM）与 IMAP 两条取件路径都不可用。"]
+
+    facts: List[str] = []
+    if clsid64 or clsid32:
+        facts.append(
+            f"已注册 {'64 位' if clsid64 else '32 位'} 的 Outlook.Application COM（CLSID {clsid64 or clsid32}）"
+        )
+    if exe_paths:
+        facts.append(f"找到经典 Outlook 程序：{exe_paths[0]}")
+    if products:
+        facts.append(f"Office 产品：{products}" + (f"（{platform}）" if platform else ""))
+    if new_outlook:
+        facts.append("检测到「新版 Outlook for Windows」：Web 应用，不提供 COM 自动化接口，装它无法被工具调用")
+    if not classic_available:
+        facts.append("未找到 Classic Outlook 的 COM 注册，也没有 OUTLOOK.EXE")
+    lines.append("【本机检测】")
+    lines.extend(f"- {fact}" for fact in facts)
+
+    lines.append("【怎么修（任选其一）】")
+    if not classic_available:
+        lines.append(
+            "- 装含 Classic Outlook 的 Office（如 Microsoft 365 个人版/家庭版、Office 家庭和商业版），"
+            "首次启动并登录邮箱后即可被自动化调用；注意「Office 家庭版 2024 / 新版 Outlook」都不含可自动化的 Outlook。"
+        )
+    else:
+        lines.append(
+            "- 已找到 Classic Outlook：请先打开并登录一次，并确认 Office 位数与 PowerShell 一致"
+            "（32 位 Office 需要 32 位 PowerShell），或点「修复」修复 Office 安装。"
+        )
+    if imap_missing:
+        lines.append(f"- 或者填 IMAP 账号：{_imap_setup_hint(imap_missing)}")
+    else:
+        lines.append("- 或者修好已填写的 IMAP 账号（连接/登录失败，原因见下）。")
+    lines.append("- 这是本机环境/配置问题，重复执行不会成功；按上面步骤处理后重新执行即可。")
+
+    if imap_error:
+        lines.append(f"【IMAP 失败原因】{imap_error}")
+    if outlook_detail:
+        lines.append(f"【Outlook 原始报错】{outlook_detail}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # 工具
 # --------------------------------------------------------------------------- #
 
@@ -281,9 +452,10 @@ class SaveOutlookAttachment(BaseTool):
     name: str = "save_outlook_attachment"
     description: str = (
         "在 Windows 上按「邮件主题关键词」检索邮箱，把匹配邮件的附件保存到本地目录，返回已保存文件的完整路径。"
-        "优先使用本机 Outlook 桌面版（COM）；若本机没有经典 Outlook，则自动回退到 IMAP 账号配置。"
+        "取件方式有两种：配好 IMAP 账号时优先直连 IMAP；否则调用 Classic Outlook 桌面版（COM 自动化）。"
+        "注意「新版 Outlook for Windows」是 Web 应用，没有 COM 自动化接口，无法被本工具调用；"
+        "若两种方式都不可用，工具会返回本机环境检测结果与具体修复步骤（此时重试无效，必须改配置或装软件）。"
         "适用于「把某份报表邮件的附件下载下来」这类需求。只读取邮件，不会发送、删除或改动已读状态。"
-        "若两种方式都不可用，会返回可读的原因与解决办法。"
     )
     parameters: dict = {
         "type": "object",
@@ -331,11 +503,27 @@ class SaveOutlookAttachment(BaseTool):
         limit = max(1, int(max_items or 500))
         target_dir = (save_dir or "").strip() or _default_save_dir()
 
-        # 始终先试 Outlook COM：这是判断「能不能用」的唯一权威方式，
-        # 不靠安装路径/注册表猜测，避免误判导致跳过 Outlook。
+        imap_cfg, imap_missing = _imap_config()
+        imap_error = ""
+
+        # IMAP 账号配好就优先走 IMAP：新版 Outlook 没有 COM 接口，IMAP 更快也更稳。
+        if imap_cfg:
+            try:
+                payload = await asyncio.to_thread(
+                    _imap_save_attachments, imap_cfg, keyword, target_dir, days, limit
+                )
+                return self._format_result(payload, keyword, target_dir, days)
+            except imaplib.IMAP4.error as e:
+                imap_error = (
+                    f"IMAP 登录或检索失败：{e}"
+                    "（多数邮箱需在网页端开启 IMAP 并用「应用专用密码 / 授权码」，不是登录密码）"
+                )
+            except OSError as e:
+                imap_error = f"连接 IMAP 服务器失败：{e}"
+
         outlook_detail = ""
         try:
-            proc = await asyncio.to_thread(
+            proc, error_text = await asyncio.to_thread(
                 _run_powershell,
                 {
                     "YOLK_OL_SUBJECT": keyword,
@@ -346,11 +534,11 @@ class SaveOutlookAttachment(BaseTool):
                 },
                 120,
             )
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
-            if proc.returncode == 0 and stdout:
-                return self._format_result(json.loads(stdout), keyword, target_dir, days)
-            outlook_detail = stderr or "Outlook COM 调用失败"
+            outlook_detail = error_text
+            if proc is not None:
+                return self._format_result(
+                    json.loads((proc.stdout or "").strip()), keyword, target_dir, days
+                )
         except subprocess.TimeoutExpired:
             return "检索 Outlook 超时（120 秒），可能邮箱过大或 Outlook 正在同步，请稍后重试。"
         except json.JSONDecodeError:
@@ -358,32 +546,7 @@ class SaveOutlookAttachment(BaseTool):
         except OSError as e:
             outlook_detail = f"无法调用 PowerShell：{e}"
 
-        cfg = _imap_config()
-        if cfg:
-            try:
-                payload = await asyncio.to_thread(
-                    _imap_save_attachments, cfg, keyword, target_dir, days, limit
-                )
-            except imaplib.IMAP4.error as e:
-                return (
-                    f"Outlook 不可用（{outlook_detail}），IMAP 登录或检索也失败：{e}。"
-                    f"请检查 agent-controller/llm_config/mail_account.json 里的 "
-                    f"imap_host / username / password（多数邮箱需要「应用专用密码」）。"
-                )
-            except OSError as e:
-                return f"Outlook 不可用（{outlook_detail}），连接 IMAP 服务器也失败：{e}"
-            return self._format_result(payload, keyword, target_dir, days)
-
-        hint = (
-            "无法读取邮箱附件：本机 Outlook COM 不可用，也没有配置 IMAP 账号。\n"
-            "任选一种方式即可让流水线跑通：\n"
-            "1) 确认已安装并登录经典版 Outlook 桌面客户端（新版 Outlook 不支持 COM）；或\n"
-            f"2) 填写 {_MAIL_ACCOUNT_JSON} 中的 imap_host / imap_port / username / password"
-            "（建议使用邮箱的「应用专用密码」），保存后重新执行。"
-        )
-        if outlook_detail:
-            hint = f"{hint}\nOutlook 失败原因：{outlook_detail}"
-        return hint
+        return _build_failure_message(outlook_detail, imap_missing, imap_error)
 
     @staticmethod
     def _format_result(
