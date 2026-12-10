@@ -17,3 +17,4 @@ local-llm-engine/logs/
 /src-tauri/gen/
 /src-tauri/target/
 /src-tauri/capabilities/
+/yolk-cloud/
